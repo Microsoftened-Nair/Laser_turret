@@ -1,106 +1,165 @@
-# Human Detection System - YOLOv8s
+# 🎯 Laser Turret — Human Detection & Servo Tracking
 
-Real-time human detection and tracking system using YOLOv8s model.
+Detects humans in real-time using **YOLOv8s**, tracks them with a **Kalman-filter SORT tracker**, and aims a **pan/tilt servo assembly + laser** at the primary target.
 
-## Features
+Designed for **Raspberry Pi 4 / 5** with a USB or CSI camera.
 
-- Real-time human detection from webcam or video files
-- Object tracking with unique IDs for each person
-- Visual feedback with bounding boxes and crosshairs
-- FPS counter and detection statistics
-- Save output video option
-- Command-line interface with customizable parameters
+---
 
-## Installation
+## Hardware
 
-### 1. Install Python 3.10.3 using pyenv
+| Component                      | Notes                                                                 |
+| ------------------------------ | --------------------------------------------------------------------- |
+| Raspberry Pi 4/5               | Any RAM will work; 4 GB+ recommended                                  |
+| USB webcam or Pi Camera Module | `/dev/video0`                                                         |
+| Pan/tilt servo bracket         | Any two 9g–25g hobby servos                                           |
+| Laser diode module             | 5 V KY-008 or similar, with current-limiting resistor                 |
+| External 5 V power for servos  | Pi GPIO 5V pin can power small servos; use a BEC/UBEC for larger ones |
 
-If you don't have `pyenv` installed, follow the [official installation guide](https://github.com/pyenv/pyenv#installation). Then run:
+### GPIO Wiring (BCM numbering)
 
-```bash
-pyenv install 3.10.3
-pyenv local 3.10.3
+```
+Pan servo  signal → GPIO 18   (hardware PWM0)
+Tilt servo signal → GPIO 19   (hardware PWM1)
+Laser enable      → GPIO 17   (3.3 V logic → NPN transistor → laser)
+Servo VCC         → 5V pin or external 5V rail
+All GNDs          → shared GND
 ```
 
-### 2. Set up Virtual Environment
+> ⚠️ **Never drive a laser diode directly from a GPIO pin.** Use a small NPN transistor (e.g. 2N2222) or MOSFET with a gate resistor. GPIO pins source a maximum of ~16 mA.
+
+---
+
+## Software Setup
+
+### 1. Clone & install dependencies
 
 ```bash
+git clone <this-repo>
+cd Laser_turret
 python -m venv virt
 source virt/bin/activate
-```
-
-### 3. Install Required Dependencies
-
-```bash
 pip install -r requirements.txt
 ```
 
-## Usage
+### 2. Install pigpio (Raspberry Pi only)
 
-### Basic Usage (Webcam)
+```bash
+sudo apt update
+sudo apt install pigpio python3-pigpio
+pip install pigpio
+
+# Start the daemon (required before running the script)
+sudo pigpiod
+
+# Optional: start pigpiod automatically at boot
+sudo systemctl enable pigpiod
+```
+
+### 3. Download the YOLOv8s model (if not already present)
+
+```bash
+python -c "from ultralytics import YOLO; YOLO('yolov8s.pt')"
+```
+
+---
+
+## Running
+
+### On Raspberry Pi (headless, with servos)
+
+```bash
+source virt/bin/activate
+sudo pigpiod          # if not already running
+python main.py --no-display
+```
+
+### On Raspberry Pi with HDMI monitor
 
 ```bash
 python main.py
 ```
 
-### From Video File
+### On a desktop / laptop (simulation mode — no hardware needed)
 
 ```bash
-python main.py --source path/to/video.mp4
+python main.py --sim
 ```
 
-### Custom Confidence Threshold
+### All CLI flags
 
-```bash
-python main.py --conf 0.6
+```
+--source      Camera index (default: 0) or path to video file
+--model       YOLOv8 weights (default: yolov8s.pt)
+--conf        Detection confidence threshold (default: 0.5)
+--iou         NMS IOU threshold (default: 0.45)
+--no-display  Headless mode — no OpenCV window
+--save PATH   Save annotated output video to PATH
+
+--pan-pin     BCM GPIO for pan servo  (default: 18)
+--tilt-pin    BCM GPIO for tilt servo (default: 19)
+--laser-pin   BCM GPIO for laser      (default: 17)
+--smoothing   Servo smoothing 0..1    (default: 0.12)
+--no-servo    Disable all servo/laser control
+--no-laser    Move servos but keep laser off
+--sim         Force simulation mode (no pigpio needed)
 ```
 
-### Save Output Video
+---
 
-```bash
-python main.py --save output.mp4
+## How It Works
+
+```
+Camera frame
+    │
+    ▼
+YOLOv8s ──────────────► person bounding boxes
+    │
+    ▼
+Kalman-Filter SORT tracker ──► tracked objects with stable IDs
+    │
+    ▼
+Target selector ──► largest box = primary target
+    │
+    ├──► Servo controller
+    │        pan  = map(center_x, 0→frame_w,  0°→180°)
+    │        tilt = map(center_y, 0→frame_h, 30°→150°)
+    │        exponential smoothing applied to reduce jitter
+    │
+    └──► Laser enable (GPIO HIGH when target locked)
 ```
 
-### All Options
+### Smoothing Factor
 
-```bash
-python main.py --help
+The `--smoothing` parameter controls how quickly servos follow the target:
+
+| Value | Behaviour               |
+| ----- | ----------------------- |
+| 0.05  | Very slow, ultra-smooth |
+| 0.12  | Default — good balance  |
+| 0.30  | Fast but may jitter     |
+| 1.00  | Instant (no smoothing)  |
+
+---
+
+## File Structure
+
+```
+Laser_turret/
+├── main.py              # Main loop — detection, tracking, servo control
+├── servo_controller.py  # Hardware abstraction (pigpio / simulation)
+├── sort.py              # Kalman-filter SORT tracker
+├── yolov8s.pt           # YOLOv8s weights
+├── requirements.txt
+└── README.md
 ```
 
-## Command-Line Arguments
+---
 
-- `--source`: Video source (0 for webcam, or path to video file) [default: 0]
-- `--model`: Path to YOLOv8 model file [default: yolov8s.pt]
-- `--conf`: Confidence threshold (0-1) [default: 0.5]
-- `--iou`: IOU threshold for NMS (0-1) [default: 0.45]
-- `--no-display`: Disable display window
-- `--save`: Path to save output video
+## Tuning Tips
 
-## Controls
-
-- Press `q` to quit the application
-- Press `Ctrl+C` to interrupt
-
-## Output Information
-
-The display shows:
-
-- **Bounding boxes**: Colored rectangles around detected humans
-- **Track IDs**: Unique identifier for each person (Person #1, #2, etc.)
-- **Crosshairs**: Green crosshairs at the center of each detection
-- **FPS**: Current frames per second
-- **Human count**: Number of humans currently detected
-
-## Model Information
-
-- **Model**: YOLOv8s (Small variant)
-- **Input**: RGB images
-- **Detection**: Person class (COCO class ID: 0)
-- **Tracking**: SORT (Simple Online and Realtime Tracking)
-
-## Notes
-
-- The YOLOv8s model (`yolov8s.pt`) must be present in the project directory
-- Lower confidence threshold = more detections but potentially more false positives
-- Higher confidence threshold = fewer but more accurate detections
-- The tracker assigns unique IDs to maintain identity across frames
+1. **Camera latency**: Use `cv2.VideoCapture(0, cv2.CAP_V4L2)` and set a lower resolution (e.g. 480p) for better FPS on Pi.
+2. **Model size**: Switch to `yolov8n.pt` (nano) for higher FPS at some accuracy cost.
+3. **Servo jitter**: Lower `--smoothing`, check power supply (servos need stable 5 V, ≥ 1 A).
+4. **Angle limits**: Edit `PAN_MIN_DEG / PAN_MAX_DEG / TILT_MIN_DEG / TILT_MAX_DEG` in `servo_controller.py` to match your physical pan/tilt bracket's range.
+5. **Target priority**: Change `select_primary_target()` in `main.py` to track the nearest, centre-most, or first-seen person instead of the largest.

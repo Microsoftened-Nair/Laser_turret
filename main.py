@@ -1,7 +1,22 @@
 #!/usr/bin/env python3
 """
-Human Detection System using YOLOv8s
-Detects and tracks humans in real-time from webcam or video feed
+Laser Turret — Human Detection + Servo Tracking
+================================================
+Uses YOLOv8s to detect humans, SORT to track them across frames,
+and a pan/tilt servo assembly to aim a laser at the primary target.
+
+Designed for Raspberry Pi 4/5 with:
+  - USB or CSI camera
+  - Two hobby servos on a pan/tilt bracket
+  - A laser diode module (5V, GPIO-switchable)
+  - pigpio daemon for smooth hardware PWM
+
+Run on Pi:
+    sudo pigpiod          # once at boot
+    python main.py --no-display
+
+Run on a desktop (simulation, no hardware needed):
+    python main.py
 """
 
 import cv2
@@ -10,261 +25,420 @@ from ultralytics import YOLO
 from sort import Sort
 import time
 import argparse
+import logging
+
+from servo_controller import create_servo_controller
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("turret")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# NMS: suppress overlapping YOLO detections before feeding to tracker
+# ─────────────────────────────────────────────────────────────────────────────
+def nms(detections: np.ndarray, iou_thresh: float = 0.5) -> np.ndarray:
+    """
+    Non-Maximum Suppression on (N,5) array [x1,y1,x2,y2,conf].
+    Returns filtered detections with redundant boxes removed.
+    """
+    if len(detections) == 0:
+        return detections
+
+    x1 = detections[:, 0]
+    y1 = detections[:, 1]
+    x2 = detections[:, 2]
+    y2 = detections[:, 3]
+    scores = detections[:, 4]
+
+    areas = (x2 - x1) * (y2 - y1)
+    order = scores.argsort()[::-1]  # highest confidence first
+
+    keep = []
+    while len(order) > 0:
+        i = order[0]
+        keep.append(i)
+
+        if len(order) == 1:
+            break
+
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+
+        inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+        iou = inter / (areas[i] + areas[rest] - inter + 1e-6)
+
+        # Only keep boxes that don't overlap too much with the current best
+        remaining = np.where(iou < iou_thresh)[0]
+        order = rest[remaining]
+
+    return detections[keep]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 class HumanDetector:
-    def __init__(self, model_path='yolov8s.pt', conf_threshold=0.5, iou_threshold=0.45):
-        """
-        Initialize the human detector
-        
-        Args:
-            model_path: Path to YOLOv8 model file
-            conf_threshold: Confidence threshold for detections
-            iou_threshold: IOU threshold for NMS
-        """
-        print(f"Loading YOLOv8 model from {model_path}...")
+    def __init__(self, model_path: str = "yolov8s.pt",
+                 conf_threshold: float = 0.5,
+                 iou_threshold: float = 0.45):
+        logger.info(f"Loading YOLOv8 model: {model_path}")
         self.model = YOLO(model_path)
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
-        self.tracker = Sort()
-        
-        # COCO dataset class ID for person is 0
-        self.person_class_id = 0
-        
-        # Colors for visualization
-        self.colors = {}
-        
-        print("Model loaded successfully!")
-    
-    def get_color(self, track_id):
-        """Get a consistent color for each track ID"""
-        if track_id not in self.colors:
-            # Generate a random but consistent color for this ID
-            np.random.seed(int(track_id))
-            self.colors[track_id] = tuple(map(int, np.random.randint(0, 255, 3)))
-        return self.colors[track_id]
-    
-    def detect_humans(self, frame):
+        self.person_class_id = 0  # COCO class-0 = person
+
+        # Tracker: stricter settings for stable tracking
+        #   min_hits=3  → track must be seen 3 consecutive frames before shown
+        #   max_age=15  → keep coasting for 15 frames if temporarily lost
+        #   iou_thresh=0.3  → require decent overlap for matching
+        self.tracker = Sort(max_age=15, min_hits=3, iou_threshold=0.3)
+
+        # Sticky target: remember the track ID we're following
+        self._target_id = None
+
+        # Per-track colour cache
+        self._colors: dict[int, tuple] = {}
+
+        logger.info("Model loaded.")
+
+    # ── Colour helper ─────────────────────────────────────────────────────────
+    def _get_color(self, track_id: int) -> tuple:
+        if track_id not in self._colors:
+            rng = np.random.RandomState(int(track_id) * 7 + 13)
+            self._colors[track_id] = tuple(int(c) for c in rng.randint(80, 230, 3))
+        return self._colors[track_id]
+
+    # ── Detection ─────────────────────────────────────────────────────────────
+    def detect_humans(self, frame: np.ndarray) -> np.ndarray:
         """
-        Detect humans in a frame
-        
-        Args:
-            frame: Input image frame (BGR format)
-            
-        Returns:
-            detections: List of detections [x1, y1, x2, y2, confidence]
+        Run YOLO on frame, return person detections as (N, 5) [x1,y1,x2,y2,conf].
+        Applies extra NMS to remove duplicate/overlapping boxes.
         """
-        # Run YOLOv8 inference
-        results = self.model(frame, conf=self.conf_threshold, iou=self.iou_threshold, verbose=False)
-        
+        results = self.model(frame,
+                             conf=self.conf_threshold,
+                             iou=self.iou_threshold,
+                             verbose=False)
         detections = []
-        
-        # Process results
         for result in results:
-            boxes = result.boxes
-            for box in boxes:
-                # Get class ID
-                class_id = int(box.cls[0])
-                
-                # Only process person detections (class 0 in COCO)
-                if class_id == self.person_class_id:
-                    # Get bounding box coordinates
+            for box in result.boxes:
+                if int(box.cls[0]) == self.person_class_id:
                     x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                    confidence = float(box.conf[0])
-                    
-                    detections.append([x1, y1, x2, y2, confidence])
-        
-        return np.array(detections) if detections else np.empty((0, 5))
-    
-    def draw_detections(self, frame, tracked_objects):
+                    conf = float(box.conf[0])
+                    detections.append([x1, y1, x2, y2, conf])
+
+        dets = np.array(detections) if detections else np.empty((0, 5))
+
+        # Extra NMS pass: YOLO sometimes outputs near-duplicate boxes
+        # (especially for a single person viewed closely)
+        if len(dets) > 1:
+            dets = nms(dets, iou_thresh=0.45)
+
+        return dets
+
+    # ── Target selection (sticky) ─────────────────────────────────────────────
+    def select_primary_target(self, tracked_objects: list) -> np.ndarray | None:
         """
-        Draw bounding boxes and tracking information on frame
-        
-        Args:
-            frame: Input image frame
-            tracked_objects: Tracked objects from SORT tracker
-            
-        Returns:
-            annotated_frame: Frame with drawn bounding boxes
+        Pick the best target to track using a STICKY strategy:
+        - If we were already tracking someone (by ID), keep tracking them
+          as long as they're still in the list.
+        - If they disappeared, switch to the largest bbox (closest person).
+        - This prevents the target from "jumping" between people.
         """
-        annotated_frame = frame.copy()
-        
+        if not tracked_objects:
+            self._target_id = None
+            return None
+
+        # Try to keep tracking the same person
+        if self._target_id is not None:
+            for obj in tracked_objects:
+                if int(obj[4]) == self._target_id:
+                    return obj
+
+        # Target lost — pick the largest bounding box (closest/most prominent)
+        best = max(tracked_objects,
+                   key=lambda o: (o[2] - o[0]) * (o[3] - o[1]))
+        self._target_id = int(best[4])
+        return best
+
+    # ── Face position estimate ─────────────────────────────────────────────────
+    @staticmethod
+    def estimate_face_position(x1, y1, x2, y2):
+        """
+        Estimate head position from a body bounding box.
+        The head is roughly in the top 15% of the bbox, horizontally centred.
+        """
+        cx = (x1 + x2) / 2.0
+        head_y = y1 + (y2 - y1) * 0.12
+        return cx, head_y
+
+    # ── Visualisation ─────────────────────────────────────────────────────────
+    def draw_detections(self, frame: np.ndarray, tracked_objects: list,
+                        primary_target=None, aim_point=None) -> np.ndarray:
+        out = frame.copy()
+
         for obj in tracked_objects:
-            x1, y1, x2, y2, track_id = obj[:5]
-            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
-            track_id = int(track_id)
-            
-            # Get color for this track
-            color = self.get_color(track_id)
-            
-            # Draw bounding box
-            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
-            
-            # Calculate center point
-            center_x = (x1 + x2) // 2
-            center_y = (y1 + y2) // 2
-            
-            # Draw center point
-            cv2.circle(annotated_frame, (center_x, center_y), 5, color, -1)
-            
-            # Draw label with track ID
-            label = f"Person #{track_id}"
-            label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-            
-            # Draw label background
-            cv2.rectangle(annotated_frame, 
-                         (x1, y1 - label_size[1] - 10), 
-                         (x1 + label_size[0], y1), 
-                         color, -1)
-            
-            # Draw label text
-            cv2.putText(annotated_frame, label, (x1, y1 - 5), 
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-            
-            # Draw crosshair at center
-            crosshair_size = 10
-            cv2.line(annotated_frame, 
-                    (center_x - crosshair_size, center_y), 
-                    (center_x + crosshair_size, center_y), 
-                    (0, 255, 0), 2)
-            cv2.line(annotated_frame, 
-                    (center_x, center_y - crosshair_size), 
-                    (center_x, center_y + crosshair_size), 
-                    (0, 255, 0), 2)
-        
-        return annotated_frame
-    
-    def process_video(self, source=0, display=True, save_output=None):
-        """
-        Process video stream for human detection
-        
-        Args:
-            source: Video source (0 for webcam, or path to video file)
-            display: Whether to display the output
-            save_output: Path to save output video (optional)
-        """
-        # Open video capture
-        cap = cv2.VideoCapture(source)
-        
-        if not cap.isOpened():
-            print(f"Error: Could not open video source {source}")
+            x1, y1, x2, y2, track_id = (int(obj[0]), int(obj[1]),
+                                          int(obj[2]), int(obj[3]),
+                                          int(obj[4]))
+
+            is_primary = (primary_target is not None and
+                          int(primary_target[4]) == track_id)
+
+            color = (0, 0, 220) if is_primary else self._get_color(track_id)
+            thickness = 3 if is_primary else 2
+
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, thickness)
+
+            label = f"{'[TARGET] ' if is_primary else ''}Person #{track_id}"
+            ls, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            cv2.rectangle(out, (x1, y1 - ls[1] - 10), (x1 + ls[0], y1), color, -1)
+            cv2.putText(out, label, (x1, y1 - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+            if is_primary:
+                fx, fy = self.estimate_face_position(x1, y1, x2, y2)
+                cv2.circle(out, (int(fx), int(fy)), 6, (0, 255, 255), 2)
+
+        # Aim crosshair (where the laser actually points)
+        if aim_point is not None:
+            ax, ay = int(aim_point[0]), int(aim_point[1])
+            ch = 18
+            cv2.line(out, (ax - ch, ay), (ax + ch, ay), (0, 0, 255), 2)
+            cv2.line(out, (ax, ay - ch), (ax, ay + ch), (0, 0, 255), 2)
+            cv2.circle(out, (ax, ay), 4, (0, 0, 255), -1)
+
+        return out
+
+    # ── Main loop ─────────────────────────────────────────────────────────────
+    def process_video(self, source=0, display: bool = True,
+                      save_output: str | None = None,
+                      servo_ctrl=None,
+                      laser_enabled: bool = True):
+        try:
+            cap = cv2.VideoCapture(source)
+            if not cap.isOpened():
+                print(f"No camera detected at source: {source}")
+                return
+        except Exception as e:
+            print(f"No camera detected at source: {source} (Error: {e})")
             return
-        
-        # Get video properties
-        fps = int(cap.get(cv2.CAP_PROP_FPS))
+
+        fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        
-        print(f"Video properties: {width}x{height} @ {fps} FPS")
-        
-        # Setup video writer if saving output
+        logger.info(f"Stream: {width}×{height} @ {fps} FPS")
+
         writer = None
         if save_output:
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             writer = cv2.VideoWriter(save_output, fourcc, fps, (width, height))
-            print(f"Saving output to {save_output}")
-        
+            logger.info(f"Saving → {save_output}")
+
+        window_name = "Laser Turret - Human Detection"
+        if display:
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(window_name, width, height)
+
         frame_count = 0
         start_time = time.time()
-        
-        print("\nStarting detection... Press 'q' to quit")
-        
+
+        # ── Aim state ─────────────────────────────────────────────────
+        # Single smoothed aim point — the ONLY smoothing layer.
+        # (servo_controller does NOT do its own smoothing anymore)
+        aim_x = width / 2.0
+        aim_y = height / 2.0
+        AIM_ALPHA = 0.35  # 0 = frozen, 1 = instant. 0.35 is responsive but smooth.
+
+        # ── Laser hold ────────────────────────────────────────────────
+        # Keep laser on for N frames after target is lost to avoid flicker
+        LASER_HOLD_FRAMES = 20
+        laser_hold_counter = 0
+
+        # ── Lost target grace period ──────────────────────────────────
+        # Don't reset aim when target briefly disappears (< N frames)
+        frames_without_target = 0
+        TARGET_GRACE_FRAMES = 10  # keep aiming at last known position
+
+        logger.info("Detection running — press 'q' to quit")
+
         try:
             while True:
                 ret, frame = cap.read()
-                
                 if not ret:
-                    print("End of video stream")
+                    logger.info("End of stream.")
                     break
-                
+
                 frame_count += 1
-                
-                # Detect humans
+
+                # ── Detect & track ────────────────────────────────────
                 detections = self.detect_humans(frame)
-                
-                # Update tracker
                 tracked_objects = self.tracker.update(detections)
-                
-                # Draw detections
-                annotated_frame = self.draw_detections(frame, tracked_objects)
-                
-                # Calculate and display FPS
-                elapsed_time = time.time() - start_time
-                current_fps = frame_count / elapsed_time if elapsed_time > 0 else 0
-                
-                # Add info overlay
-                info_text = f"FPS: {current_fps:.1f} | Humans: {len(tracked_objects)}"
-                cv2.putText(annotated_frame, info_text, (10, 30), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-                
-                # Display frame
+
+                # ── Pick primary target ───────────────────────────────
+                primary = self.select_primary_target(tracked_objects)
+
+                # ── Servo + laser control ─────────────────────────────
+                aim_point = None
+                if servo_ctrl is not None:
+                    if primary is not None:
+                        x1, y1, x2, y2 = (primary[0], primary[1],
+                                           primary[2], primary[3])
+                        # Aim at estimated face/head position
+                        fx, fy = self.estimate_face_position(x1, y1, x2, y2)
+
+                        # Smooth the aim point (single layer of smoothing)
+                        aim_x += AIM_ALPHA * (fx - aim_x)
+                        aim_y += AIM_ALPHA * (fy - aim_y)
+
+                        servo_ctrl.move_to_pixel(aim_x, aim_y, width, height)
+
+                        if laser_enabled:
+                            servo_ctrl.set_laser(True)
+                        laser_hold_counter = LASER_HOLD_FRAMES
+                        frames_without_target = 0
+
+                    else:
+                        # No target this frame
+                        frames_without_target += 1
+
+                        # Laser hold-off: keep laser on briefly
+                        if laser_enabled:
+                            laser_hold_counter -= 1
+                            if laser_hold_counter <= 0:
+                                servo_ctrl.set_laser(False)
+
+                        # Don't move servos during grace period
+                        # (keeps aiming at last known position)
+
+                    aim_point = (aim_x, aim_y)
+
+                # ── Annotate frame ────────────────────────────────────
+                annotated = self.draw_detections(
+                    frame, tracked_objects, primary, aim_point
+                )
+
+                # Servo angle overlay
+                if servo_ctrl is not None:
+                    pan, tilt = servo_ctrl.current_angles
+                    cv2.putText(annotated,
+                                f"Pan={pan:.1f}  Tilt={tilt:.1f}",
+                                (10, 60),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 0), 2)
+
+                # FPS + target count
+                elapsed = time.time() - start_time
+                cur_fps = frame_count / elapsed if elapsed > 0 else 0
+                laser_on = servo_ctrl and servo_ctrl.laser_on
+                info = (f"FPS: {cur_fps:.1f}  |  "
+                        f"Humans: {len(tracked_objects)}  |  "
+                        f"Laser: {'ON' if laser_on else 'OFF'}")
+                cv2.putText(annotated, info, (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+
                 if display:
-                    cv2.imshow('Human Detection - YOLOv8s', annotated_frame)
-                
-                # Save frame
+                    cv2.imshow(window_name, annotated)
+
                 if writer:
-                    writer.write(annotated_frame)
-                
-                # Check for quit
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    print("\nQuitting...")
+                    writer.write(annotated)
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    logger.info("User quit.")
                     break
-                
+
         except KeyboardInterrupt:
-            print("\nInterrupted by user")
-        
+            logger.info("Interrupted.")
+
         finally:
-            # Cleanup
             cap.release()
             if writer:
                 writer.release()
             if display:
                 cv2.destroyAllWindows()
-            
-            # Print statistics
-            elapsed_time = time.time() - start_time
-            avg_fps = frame_count / elapsed_time if elapsed_time > 0 else 0
-            print(f"\nProcessed {frame_count} frames in {elapsed_time:.2f} seconds")
-            print(f"Average FPS: {avg_fps:.2f}")
+            if servo_ctrl:
+                servo_ctrl.set_laser(False)
+                servo_ctrl.center()
+                time.sleep(0.3)
+                servo_ctrl.cleanup()
+
+            elapsed = time.time() - start_time
+            avg_fps = frame_count / elapsed if elapsed > 0 else 0
+            logger.info(f"Done — {frame_count} frames in {elapsed:.1f}s  avg {avg_fps:.1f} FPS")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
 def main():
-    parser = argparse.ArgumentParser(description='Human Detection using YOLOv8s')
-    parser.add_argument('--source', type=str, default='0', 
-                       help='Video source (0 for webcam, or path to video file)')
-    parser.add_argument('--model', type=str, default='yolov8s.pt',
-                       help='Path to YOLOv8 model file')
-    parser.add_argument('--conf', type=float, default=0.5,
-                       help='Confidence threshold (0-1)')
-    parser.add_argument('--iou', type=float, default=0.45,
-                       help='IOU threshold for NMS (0-1)')
-    parser.add_argument('--no-display', action='store_true',
-                       help='Disable display window')
-    parser.add_argument('--save', type=str, default=None,
-                       help='Path to save output video')
-    
+    parser = argparse.ArgumentParser(
+        description="Laser Turret — YOLOv8 human detection + servo tracking"
+    )
+    # ── Detection ──────────────────────────────────────────────────────────
+    parser.add_argument("--source", default="0",
+                        help="Camera index (e.g. 0) or video file path")
+    parser.add_argument("--model", default="yolov8s.pt",
+                        help="YOLOv8 model weights")
+    parser.add_argument("--conf", type=float, default=0.45,
+                        help="Detection confidence threshold (default: 0.45)")
+    parser.add_argument("--iou", type=float, default=0.45,
+                        help="NMS IOU threshold")
+
+    # ── Display / output ───────────────────────────────────────────────────
+    parser.add_argument("--no-display", action="store_true",
+                        help="Headless mode (no OpenCV window)")
+    parser.add_argument("--save", default=None,
+                        help="Path to save annotated output video")
+
+    # ── Servo hardware ─────────────────────────────────────────────────────
+    parser.add_argument("--pan-pin", type=int, default=18,
+                        help="BCM GPIO pin for pan servo")
+    parser.add_argument("--tilt-pin", type=int, default=19,
+                        help="BCM GPIO pin for tilt servo")
+    parser.add_argument("--laser-pin", type=int, default=17,
+                        help="BCM GPIO pin for laser enable")
+    parser.add_argument("--no-servo", action="store_true",
+                        help="Disable all servo/laser control")
+    parser.add_argument("--no-laser", action="store_true",
+                        help="Keep servos active but disable laser output")
+    parser.add_argument("--sim", action="store_true",
+                        help="Force simulation mode even on Raspberry Pi")
+
     args = parser.parse_args()
-    
-    # Convert source to int if it's a number (webcam)
+
+    # Source: int index or file path
     try:
         source = int(args.source)
     except ValueError:
         source = args.source
-    
-    # Initialize detector
+
+    # ── Servo controller ───────────────────────────────────────────────────
+    servo_ctrl = None
+    if not args.no_servo:
+        servo_ctrl = create_servo_controller(
+            pan_pin=args.pan_pin,
+            tilt_pin=args.tilt_pin,
+            laser_pin=args.laser_pin,
+            force_sim=args.sim,
+        )
+
+    # ── Detector ───────────────────────────────────────────────────────────
     detector = HumanDetector(
         model_path=args.model,
         conf_threshold=args.conf,
-        iou_threshold=args.iou
+        iou_threshold=args.iou,
     )
-    
-    # Process video
+
     detector.process_video(
         source=source,
         display=not args.no_display,
-        save_output=args.save
+        save_output=args.save,
+        servo_ctrl=servo_ctrl,
+        laser_enabled=not args.no_laser,
     )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

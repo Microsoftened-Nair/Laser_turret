@@ -1,4 +1,10 @@
-# YOLOv8 Human Detection dependencies
+# Core detection
 ultralytics>=8.0.0
 opencv-python>=4.8.0
 scipy>=1.10.0
+numpy>=1.24.0
+
+# Raspberry Pi servo control (install on Pi only)
+# Install: pip install pigpio
+# Daemon:  sudo pigpiod
+# pigpio   # uncomment on Pi
