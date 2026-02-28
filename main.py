@@ -102,6 +102,10 @@ class HumanDetector:
         # Sticky target: remember the track ID we're following
         self._target_id = None
 
+        # Face detection cascades for aiming exactly at the head
+        self.face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+        self.profile_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_profileface.xml')
+
         # Per-track colour cache
         self._colors: dict[int, tuple] = {}
 
@@ -167,15 +171,41 @@ class HumanDetector:
         return best
 
     # ── Face position estimate ─────────────────────────────────────────────────
-    @staticmethod
-    def estimate_face_position(x1, y1, x2, y2):
+    def estimate_face_position(self, frame: np.ndarray, x1: float, y1: float, x2: float, y2: float) -> tuple[float, float]:
         """
-        Estimate head position from a body bounding box.
-        The head is roughly in the top 15% of the bbox, horizontally centred.
+        Estimate actual head position using a face detector inside the primary body bounding box.
+        Falls back to a proportional estimate if the face is hidden or looking away.
         """
+        x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+        h, w = y2 - y1, x2 - x1
+        
+        # Search for a face in the top 40% of the bounding box
+        crop_y1 = max(0, y1)
+        crop_y2 = min(frame.shape[0], int(y1 + h * 0.40))
+        crop_x1 = max(0, x1)
+        crop_x2 = min(frame.shape[1], x2)
+        
+        if crop_y2 > crop_y1 and crop_x2 > crop_x1:
+            roi_color = frame[crop_y1:crop_y2, crop_x1:crop_x2]
+            roi_gray = cv2.cvtColor(roi_color, cv2.COLOR_BGR2GRAY)
+            
+            # Detect frontal faces
+            faces = self.face_cascade.detectMultiScale(roi_gray, scaleFactor=1.1, minNeighbors=3, minSize=(15, 15))
+            
+            # If no frontal face, try profile face
+            if len(faces) == 0:
+                faces = self.profile_cascade.detectMultiScale(roi_gray, scaleFactor=1.1, minNeighbors=3, minSize=(15, 15))
+                
+            if len(faces) > 0:
+                # Pick the largest detected face (likely the target person's)
+                best_face = max(faces, key=lambda f: f[2]*f[3])
+                fx, fy, fw, fh = best_face
+                return float(crop_x1 + fx + fw / 2.0), float(crop_y1 + fy + fh / 2.0)
+                
+        # Fallback
         cx = (x1 + x2) / 2.0
-        head_y = y1 + (y2 - y1) * 0.12
-        return cx, head_y
+        head_y = y1 + h * 0.12
+        return float(cx), float(head_y)
 
     # ── Visualisation ─────────────────────────────────────────────────────────
     def draw_detections(self, frame: np.ndarray, tracked_objects: list,
@@ -202,7 +232,7 @@ class HumanDetector:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
             if is_primary:
-                fx, fy = self.estimate_face_position(x1, y1, x2, y2)
+                fx, fy = self.estimate_face_position(frame, x1, y1, x2, y2)
                 cv2.circle(out, (int(fx), int(fy)), 6, (0, 255, 255), 2)
 
         # Aim crosshair (where the laser actually points)
@@ -290,7 +320,7 @@ class HumanDetector:
                         x1, y1, x2, y2 = (primary[0], primary[1],
                                            primary[2], primary[3])
                         # Aim at estimated face/head position
-                        fx, fy = self.estimate_face_position(x1, y1, x2, y2)
+                        fx, fy = self.estimate_face_position(frame, x1, y1, x2, y2)
 
                         # Smooth the aim point (single layer of smoothing)
                         aim_x += AIM_ALPHA * (fx - aim_x)
