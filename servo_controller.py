@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-Servo + Laser Controller for Raspberry Pi Laser Turret
+Servo, serial, and laser controllers for the turret demo.
 
 Hardware connections (defaults, override via config):
-  Pan  servo  → GPIO 18  (hardware PWM)
-  Tilt servo  → GPIO 19  (hardware PWM)
-  Laser diode → GPIO 17  (digital output, active HIGH)
+    Pan  servo  → GPIO 18  (hardware PWM)
+    Tilt servo  → GPIO 19  (hardware PWM)
+    Laser diode → GPIO 17  (digital output, active HIGH)
 
-Uses pigpio for smooth hardware PWM.  Falls back to a
-SimulatedServoController when pigpio is unavailable (dev/desktop).
+The serial controller is meant for an STM32 that receives tracking
+commands over UART and then drives the motor locally.
 
 NOTE: This controller does NOT apply its own smoothing.
-      Smoothing is handled upstream in main.py's aim loop.
-      This keeps a single, predictable smoothing layer.
+            Smoothing is handled upstream in main.py's aim loop.
+            This keeps a single, predictable smoothing layer.
 """
 
+import os
 import time
 import logging
 
@@ -47,6 +48,16 @@ def _pixel_to_angles(pixel_x: float, pixel_y: float,
     pan = max(PAN_MIN_DEG, min(PAN_MAX_DEG, pan))
     tilt = max(TILT_MIN_DEG, min(TILT_MAX_DEG, tilt))
     return pan, tilt
+
+
+def _pixel_to_normalized_offset(pixel_x: float, pixel_y: float,
+                                frame_width: int, frame_height: int) -> tuple[float, float]:
+    """Convert a pixel position to a centered [-1, 1] offset."""
+    if frame_width <= 0 or frame_height <= 0:
+        return 0.0, 0.0
+    x = (pixel_x / frame_width) * 2.0 - 1.0
+    y = (pixel_y / frame_height) * 2.0 - 1.0
+    return max(-1.0, min(1.0, x)), max(-1.0, min(1.0, y))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -82,6 +93,188 @@ class SimulatedServoController:
 
     def cleanup(self):
         logger.info("[SIM] Cleanup complete")
+
+    @property
+    def current_angles(self):
+        return self.pan_angle, self.tilt_angle
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+class SerialMotorController:
+    """
+    UART bridge for an STM32 motor controller.
+
+    The host sends line-based commands:
+      TRACK,<x_offset>,<y_offset>
+      LASER,0|1
+      CENTER
+      STOP
+
+    Offsets are normalized to [-1, 1] with 0 being the center of frame.
+    """
+
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 0.1):
+        try:
+            import serial  # type: ignore
+        except Exception as exc:  # pragma: no cover - depends on local env
+            raise RuntimeError(
+                "pyserial is required for STM32 serial control. Install it with: pip install pyserial"
+            ) from exc
+
+        self._serial = serial.Serial(port, baudrate=baudrate, timeout=timeout)
+        time.sleep(0.2)
+        self.pan_angle = 90.0
+        self.tilt_angle = 90.0
+        self.laser_on = False
+        self._last_offset = (0.0, 0.0)
+        logger.info(f"[STM32] Serial controller connected on {port} @ {baudrate}")
+
+    def _send(self, message: str):
+        payload = (message.strip() + "\n").encode("utf-8")
+        self._serial.write(payload)
+
+    def move_to_pixel(self, pixel_x: float, pixel_y: float,
+                      frame_width: int, frame_height: int):
+        x_offset, y_offset = _pixel_to_normalized_offset(
+            pixel_x, pixel_y, frame_width, frame_height
+        )
+        self._last_offset = (x_offset, y_offset)
+        self.pan_angle, self.tilt_angle = _pixel_to_angles(
+            pixel_x, pixel_y, frame_width, frame_height
+        )
+        self._send(f"TRACK,{x_offset:.3f},{y_offset:.3f}")
+
+    def set_laser(self, state: bool):
+        if state != self.laser_on:
+            self.laser_on = state
+            self._send(f"LASER,{1 if state else 0}")
+            logger.info(f"[STM32] Laser {'ON' if state else 'OFF'}")
+
+    def center(self):
+        self.pan_angle = 90.0
+        self.tilt_angle = 90.0
+        self._last_offset = (0.0, 0.0)
+        self._send("CENTER")
+
+    def cleanup(self):
+        try:
+            self.set_laser(False)
+            self._send("STOP")
+        finally:
+            self._serial.close()
+            logger.info("[STM32] Serial connection closed")
+
+    @property
+    def current_angles(self):
+        return self.pan_angle, self.tilt_angle
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+class ArduinoServoController:
+    """
+    Serial controller for the Arduino running Laser_Turret_360_source_code_v3.
+    Sends standard TRACK, LASER, CENTER, and STOP commands over USB serial.
+    Includes a longer boot time delay to account for Arduino auto-reset on connect.
+
+    If a calibration.json file exists (created by calibrate.py), the saved
+    gain / inversion / deadzone / neutral values are sent to the Arduino
+    as a CONFIG command on startup.
+    """
+
+    _CALIBRATION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration.json")
+
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 0.1):
+        try:
+            import serial  # type: ignore
+        except Exception as exc:  # pragma: no cover
+            raise RuntimeError(
+                "pyserial is required for Arduino serial control. Install it with: pip install pyserial"
+            ) from exc
+
+        logger.info(f"[Arduino] Connecting on {port} @ {baudrate}...")
+        self._serial = serial.Serial(port, baudrate=baudrate, timeout=timeout)
+        self._serial.dtr = True
+        self._serial.rts = True
+        # Arduino auto-resets when the serial port opens. We must wait for it to boot and calibrate.
+        time.sleep(2.0)
+
+        self.pan_angle = 90.0
+        self.tilt_angle = 90.0
+        self.laser_on = False
+        self._last_offset = (0.0, 0.0)
+
+        # Load and apply saved calibration if available
+        self._apply_calibration()
+
+        logger.info(f"[Arduino] Controller ready on {port}")
+
+    def _apply_calibration(self):
+        """Load calibration.json and send CONFIG command to the Arduino."""
+        if not os.path.exists(self._CALIBRATION_FILE):
+            logger.info("[Arduino] No calibration.json found, using Arduino defaults")
+            return
+        try:
+            import json
+            with open(self._CALIBRATION_FILE, "r") as f:
+                cal = json.load(f)
+            cmd = (
+                f"CONFIG,"
+                f"{cal.get('speed_gain_x', 80.0):.1f},"
+                f"{cal.get('speed_gain_y', 80.0):.1f},"
+                f"{cal.get('deadzone', 0.03):.3f},"
+                f"{cal.get('invert_x', 1)},"
+                f"{cal.get('invert_y', 1)},"
+                f"{cal.get('neutral_x', 90)},"
+                f"{cal.get('neutral_y', 90)}"
+            )
+            self._send(cmd)
+            logger.info(f"[Arduino] Applied calibration: {cal}")
+        except Exception as e:
+            logger.warning(f"[Arduino] Failed to load calibration: {e}")
+
+    def _send(self, message: str):
+        payload = (message.strip() + "\n").encode("utf-8")
+        self._serial.write(payload)
+        
+        # Read back any pending feedback from the Arduino
+        while self._serial.in_waiting > 0:
+            try:
+                line = self._serial.readline().decode("utf-8", errors="ignore").strip()
+                if line:
+                    logger.info(f"[Arduino Feedback] {line}")
+            except Exception as e:
+                logger.debug(f"Failed to read from serial: {e}")
+
+    def move_to_pixel(self, pixel_x: float, pixel_y: float,
+                      frame_width: int, frame_height: int):
+        x_offset, y_offset = _pixel_to_normalized_offset(
+            pixel_x, pixel_y, frame_width, frame_height
+        )
+        self._last_offset = (x_offset, y_offset)
+        self.pan_angle, self.tilt_angle = _pixel_to_angles(
+            pixel_x, pixel_y, frame_width, frame_height
+        )
+        self._send(f"TRACK,{x_offset:.3f},{y_offset:.3f}")
+
+    def set_laser(self, state: bool):
+        if state != self.laser_on:
+            self.laser_on = state
+            self._send(f"LASER,{1 if state else 0}")
+            logger.info(f"[Arduino] Laser {'ON' if state else 'OFF'}")
+
+    def center(self):
+        self.pan_angle = 90.0
+        self.tilt_angle = 90.0
+        self._last_offset = (0.0, 0.0)
+        self._send("CENTER")
+
+    def cleanup(self):
+        try:
+            self.set_laser(False)
+            self._send("STOP")
+        finally:
+            self._serial.close()
+            logger.info("[Arduino] Serial connection closed")
 
     @property
     def current_angles(self):
@@ -163,12 +356,22 @@ class PigpioServoController:
 # ─────────────────────────────────────────────────────────────────────────────
 def create_servo_controller(pan_pin: int = 18, tilt_pin: int = 19,
                             laser_pin: int = 17,
+                            stm32_port: str | None = None,
+                            serial_baud: int = 115200,
+                            arduino_port: str | None = None,
+                            arduino_baud: int = 115200,
                             force_sim: bool = False):
     """
-    Factory — returns a real or simulated controller.
+    Factory — returns a real, serial (STM32/Arduino) or simulated controller.
     """
     if force_sim:
         return SimulatedServoController(pan_pin, tilt_pin, laser_pin)
+
+    if arduino_port:
+        return ArduinoServoController(arduino_port, baudrate=arduino_baud)
+
+    if stm32_port:
+        return SerialMotorController(stm32_port, baudrate=serial_baud)
 
     try:
         ctrl = PigpioServoController(pan_pin, tilt_pin, laser_pin)

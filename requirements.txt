@@ -8,3 +8,6 @@ numpy>=1.24.0
 # Install: pip install pigpio
 # Daemon:  sudo pigpiod
 # pigpio   # uncomment on Pi
+
+# STM32 / UART bridge
+pyserial>=3.5

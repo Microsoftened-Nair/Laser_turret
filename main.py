@@ -17,6 +17,9 @@ Run on Pi:
 
 Run on a desktop (simulation, no hardware needed):
     python main.py
+
+Run with an STM32 motor controller over USB/UART:
+    python main.py --stm32-port /dev/ttyUSB0
 """
 
 import cv2
@@ -429,6 +432,14 @@ def main():
                         help="BCM GPIO pin for tilt servo")
     parser.add_argument("--laser-pin", type=int, default=17,
                         help="BCM GPIO pin for laser enable")
+    parser.add_argument("--stm32-port", default=None,
+                        help="Serial port for an STM32 motor controller (e.g. /dev/ttyUSB0)")
+    parser.add_argument("--serial-baud", type=int, default=115200,
+                        help="Baud rate for the STM32 serial link")
+    parser.add_argument("--arduino-port", default=None,
+                        help="Serial port for an Arduino servo controller (e.g. /dev/ttyACM0 or COM3)")
+    parser.add_argument("--arduino-baud", type=int, default=115200,
+                        help="Baud rate for the Arduino serial link (default: 115200)")
     parser.add_argument("--no-servo", action="store_true",
                         help="Disable all servo/laser control")
     parser.add_argument("--no-laser", action="store_true",
@@ -447,12 +458,20 @@ def main():
     # ── Servo controller ───────────────────────────────────────────────────
     servo_ctrl = None
     if not args.no_servo:
-        servo_ctrl = create_servo_controller(
-            pan_pin=args.pan_pin,
-            tilt_pin=args.tilt_pin,
-            laser_pin=args.laser_pin,
-            force_sim=args.sim,
-        )
+        try:
+            servo_ctrl = create_servo_controller(
+                pan_pin=args.pan_pin,
+                tilt_pin=args.tilt_pin,
+                laser_pin=args.laser_pin,
+                stm32_port=args.stm32_port,
+                serial_baud=args.serial_baud,
+                arduino_port=args.arduino_port,
+                arduino_baud=args.arduino_baud,
+                force_sim=args.sim,
+            )
+        except Exception as exc:
+            logger.error(f"Failed to create controller: {exc}")
+            raise SystemExit(1)
 
     # ── Detector ───────────────────────────────────────────────────────────
     detector = HumanDetector(

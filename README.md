@@ -1,6 +1,6 @@
 # 🎯 Laser Turret — Human Detection & Servo Tracking
 
-Detects humans in real-time using **YOLOv8s**, tracks them with a **Kalman-filter SORT tracker**, and aims a **pan/tilt servo assembly + laser** at the primary target.
+Detects humans in real-time using **YOLOv8s**, tracks them with a **Kalman-filter SORT tracker**, and sends the primary target position to either a **pan/tilt servo assembly + laser** or an **STM32 motor controller over UART**.
 
 Designed for **Raspberry Pi 4 / 5** with a USB or CSI camera.
 
@@ -15,6 +15,7 @@ Designed for **Raspberry Pi 4 / 5** with a USB or CSI camera.
 | Pan/tilt servo bracket         | Any two 9g–25g hobby servos                                           |
 | Laser diode module             | 5 V KY-008 or similar, with current-limiting resistor                 |
 | External 5 V power for servos  | Pi GPIO 5V pin can power small servos; use a BEC/UBEC for larger ones |
+| STM32 motor controller         | Optional. Receives `TRACK` / `LASER` / `CENTER` / `STOP` commands over UART |
 
 ### GPIO Wiring (BCM numbering)
 
@@ -80,6 +81,39 @@ python main.py --no-display
 python main.py
 ```
 
+### With an STM32 motor controller over USB/UART
+
+```bash
+python main.py --stm32-port /dev/ttyUSB0 --serial-baud 115200
+```
+
+The host sends one-line commands to the STM32:
+
+```text
+TRACK,<x_offset>,<y_offset>
+LASER,0|1
+CENTER
+STOP
+```
+
+`TRACK` uses normalized offsets in the range `[-1, 1]`, with `0` meaning the target is centered in the camera frame. The STM32 firmware should translate that into whatever motor control you use locally, and it should stop the motor if it stops receiving `TRACK` updates for a short timeout.
+
+### With an Arduino servo controller over USB/UART
+
+```bash
+python main.py --arduino-port /dev/ttyACM0 --arduino-baud 115200
+```
+
+The host sends standard line commands to the Arduino:
+```text
+TRACK,<x_offset>,<y_offset>
+LASER,0|1
+CENTER
+STOP
+```
+
+The Arduino sketch (`Laser_Turret_360_source_code_v3.ino`) supports dual control mode: it automatically switches to serial control mode upon receiving a command, and reverts to manual joystick control if no serial commands are received for 2 seconds.
+
 ### On a desktop / laptop (simulation mode — no hardware needed)
 
 ```bash
@@ -89,20 +123,24 @@ python main.py --sim
 ### All CLI flags
 
 ```
---source      Camera index (default: 0) or path to video file
---model       YOLOv8 weights (default: yolov8s.pt)
---conf        Detection confidence threshold (default: 0.5)
---iou         NMS IOU threshold (default: 0.45)
---no-display  Headless mode — no OpenCV window
---save PATH   Save annotated output video to PATH
+--source        Camera index (default: 0) or path to video file
+--model         YOLOv8 weights (default: yolov8s.pt)
+--conf          Detection confidence threshold (default: 0.5)
+--iou           NMS IOU threshold (default: 0.45)
+--no-display    Headless mode — no OpenCV window
+--save PATH     Save annotated output video to PATH
 
---pan-pin     BCM GPIO for pan servo  (default: 18)
---tilt-pin    BCM GPIO for tilt servo (default: 19)
---laser-pin   BCM GPIO for laser      (default: 17)
---smoothing   Servo smoothing 0..1    (default: 0.12)
---no-servo    Disable all servo/laser control
---no-laser    Move servos but keep laser off
---sim         Force simulation mode (no pigpio needed)
+--pan-pin       BCM GPIO for pan servo  (default: 18)
+--tilt-pin      BCM GPIO for tilt servo (default: 19)
+--laser-pin     BCM GPIO for laser      (default: 17)
+--no-servo      Disable all servo/laser control
+--no-laser      Move servos but keep laser off
+--sim           Force simulation mode (no pigpio needed)
+--stm32-port    Serial port for an STM32 motor controller
+--serial-baud   Baud rate for the STM32 serial link (default: 115200)
+--arduino-port  Serial port for an Arduino servo controller (e.g. /dev/ttyACM0 or COM3)
+--arduino-baud  Baud rate for the Arduino serial link (default: 115200)
+```
 ```
 
 ---
@@ -121,9 +159,8 @@ Kalman-Filter SORT tracker ──► tracked objects with stable IDs
     ▼
 Target selector ──► largest box = primary target
     │
-    ├──► Servo controller
-    │        pan  = map(center_x, 0→frame_w,  0°→180°)
-    │        tilt = map(center_y, 0→frame_h, 30°→150°)
+    ├──► Servo controller or STM32 serial bridge
+    │        pan/tilt = map(target center to control output)
     │        exponential smoothing applied to reduce jitter
     │
     └──► Laser enable (GPIO HIGH when target locked)
@@ -162,4 +199,6 @@ Laser_turret/
 2. **Model size**: Switch to `yolov8n.pt` (nano) for higher FPS at some accuracy cost.
 3. **Servo jitter**: Lower `--smoothing`, check power supply (servos need stable 5 V, ≥ 1 A).
 4. **Angle limits**: Edit `PAN_MIN_DEG / PAN_MAX_DEG / TILT_MIN_DEG / TILT_MAX_DEG` in `servo_controller.py` to match your physical pan/tilt bracket's range.
-5. **Target priority**: Change `select_primary_target()` in `main.py` to track the nearest, centre-most, or first-seen person instead of the largest.
+5. **Smoothing**: The host-side aim smoothing is fixed in `main.py` as `AIM_ALPHA`. Adjust that constant if you want faster or slower motion.
+6. **Target priority**: Change `select_primary_target()` in `main.py` to track the nearest, centre-most, or first-seen person instead of the largest.
+7. **STM32 control**: If your motor is driven by STM32, keep the host side focused on detection and send the target offset over UART. Your STM32 firmware should handle the actual motor driver, limits, and stop timeout.
