@@ -124,9 +124,18 @@ python main.py --sim
 
 ```
 --source        Camera index (default: 0) or path to video file
---model         YOLOv8 weights (default: yolov8s.pt)
---conf          Detection confidence threshold (default: 0.5)
+--model         YOLOv8 weights (default: yolov8n.pt)
+--conf          Detection confidence threshold (default: 0.45)
 --iou           NMS IOU threshold (default: 0.45)
+--imgsz         YOLO inference image size (default: 480)
+--no-async      Disable asynchronous YOLO inference worker
+--detect-interval In sync mode, run YOLO every N frames (default: 1)
+--coast         Kalman filter coasting frames between detections (default: 5)
+--no-face-detect Disable Haar cascade face detection; use fast proportional head positioning
+--face-interval  Run Haar face refinement every N frames on target (default: 3)
+--width         Camera capture width (e.g. 640)
+--height        Camera capture height (e.g. 480)
+--fps           Camera capture FPS (e.g. 30)
 --no-display    Headless mode — no OpenCV window
 --save PATH     Save annotated output video to PATH
 

@@ -3,15 +3,29 @@
 Servo servoX; // Continuous rotation servo (X-axis - MG995)
 Servo servoY; // Continuous rotation servo (Y-axis - MG90S 360-degree variant)
 
-const int joystickX = A0;
-const int joystickY = A1;
-const int laserPin = 13;
-const int resetButton = 2;
-const int masterSwitch = 4;
+// ===== Pin Assignments =====
+#if defined(ARDUINO_ARCH_STM32)
+  const int servoXPin = PA8;   // Pan Servo PWM on PA8
+  const int servoYPin = PA9;   // Tilt Servo PWM on PA9
+  const int laserPin = D13;    // Laser on D13 (onboard LED)
+  const int resetButton = D2;
+  const int masterSwitch = D4;
+  const int joystickX = A0;
+  const int joystickY = A1;
+#else
+  const int servoXPin = 9;
+  const int servoYPin = 10;
+  const int laserPin = 13;
+  const int resetButton = 2;
+  const int masterSwitch = 4;
+  const int joystickX = A0;
+  const int joystickY = A1;
+#endif
 
 // ===== Options =====
 #define USE_JOYSTICK 0       // Set to 1 if you have a physical joystick connected
 #define USE_SAFETY_SWITCH 0  // Set to 1 if you have a physical safety toggle on Pin 4
+#define USE_RESET_BUTTON 0   // Set to 1 if you have a physical reset push button on Pin 2
 
 // ===== Neutral Calibration Values =====
 // For continuous rotation servos, these represent "stop" (typically around 90).
@@ -49,12 +63,16 @@ void setup() {
   Serial.begin(115200);
   Serial.println("STATUS:ARDUINO_BOOTING");
 
-  servoX.attach(9);
-  servoY.attach(10);
+  servoX.attach(servoXPin);
+  servoY.attach(servoYPin);
 
   pinMode(laserPin, OUTPUT);
+#if USE_RESET_BUTTON
   pinMode(resetButton, INPUT_PULLUP);
+#endif
+#if USE_SAFETY_SWITCH
   pinMode(masterSwitch, INPUT_PULLUP);
+#endif
 
   digitalWrite(laserPin, HIGH);
 
@@ -119,6 +137,7 @@ void loop() {
   }
 #endif
 
+#if USE_RESET_BUTTON
   if (digitalRead(resetButton) == LOW) {
     servoX.write(neutralPWM_X);
     servoY.write(neutralPWM_Y);
@@ -126,6 +145,7 @@ void loop() {
     delay(300);
     return;
   }
+#endif
 
   // 3. Fallback check for serial timeout
   if (currentMode == MODE_SERIAL && (millis() - lastSerialTime > serialTimeout)) {

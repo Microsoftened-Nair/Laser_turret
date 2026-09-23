@@ -69,9 +69,15 @@ class KalmanBoxTracker:
         self.hit_streak = 1         # consecutive matched updates
         self.age = 0                # total frames since creation
         self.time_since_update = 0  # frames since last matched update
+        self.confirmed = False      # becomes True once hit_streak >= min_hits
 
-    def predict(self) -> np.ndarray:
+    def predict(self, is_step_predict: bool = False) -> np.ndarray:
+
         """Advance state by one frame. Returns predicted [x1,y1,x2,y2]."""
+        # Damp velocity when coasting without detection update to prevent trajectory runaway
+        if self.time_since_update > 0:
+            self.x[4:] *= 0.85
+
         self.x = self.F @ self.x
         self.P = self.F @ self.P @ self.F.T + self.Q
 
@@ -82,8 +88,9 @@ class KalmanBoxTracker:
             self.x[3] = self.x[1] + 1.0
 
         self.age += 1
-        if self.time_since_update > 0:
-            self.hit_streak = 0
+        if not is_step_predict:
+            if self.time_since_update > 0:
+                self.hit_streak = 0
         self.time_since_update += 1
 
         return self.x[:4].copy()
@@ -132,9 +139,10 @@ def iou_batch(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def associate_detections(detections: np.ndarray,
                          predictions: np.ndarray,
-                         iou_threshold: float = 0.3):
+                         iou_threshold: float = 0.20):
     """
-    Match detections → predicted tracks using Hungarian algorithm on IoU.
+    Match detections → predicted tracks using Hungarian algorithm on IoU
+    with center-distance fallback for robust continuous tracking.
 
     Returns:
         matches       — list of (det_idx, trk_idx)
@@ -146,6 +154,7 @@ def associate_detections(detections: np.ndarray,
     if len(detections) == 0:
         return [], [], list(range(len(predictions)))
 
+    # Stage 1: Hungarian IoU matching
     iou_mat = iou_batch(detections[:, :4], predictions)
     cost = 1.0 - iou_mat
 
@@ -164,6 +173,31 @@ def associate_detections(detections: np.ndarray,
     unmatched_det = [i for i in range(len(detections)) if i not in matched_det]
     unmatched_trk = [j for j in range(len(predictions)) if j not in matched_trk]
 
+    # Stage 2: Center distance fallback for remaining unmatched candidates
+    if unmatched_det and unmatched_trk:
+        for d in list(unmatched_det):
+            det_box = detections[d, :4]
+            det_cx = (det_box[0] + det_box[2]) / 2.0
+            det_cy = (det_box[1] + det_box[3]) / 2.0
+            det_diag = np.hypot(det_box[2] - det_box[0], det_box[3] - det_box[1])
+
+            best_t = None
+            best_dist = float("inf")
+            for t in unmatched_trk:
+                trk_box = predictions[t]
+                trk_cx = (trk_box[0] + trk_box[2]) / 2.0
+                trk_cy = (trk_box[1] + trk_box[3]) / 2.0
+                dist = np.hypot(det_cx - trk_cx, det_cy - trk_cy)
+                # If center distance is within 70% of box diagonal, associate to prevent ID hopping
+                if dist < 0.7 * det_diag and dist < best_dist:
+                    best_dist = dist
+                    best_t = t
+
+            if best_t is not None:
+                matches.append((d, best_t))
+                unmatched_det.remove(d)
+                unmatched_trk.remove(best_t)
+
     return matches, unmatched_det, unmatched_trk
 
 
@@ -178,19 +212,43 @@ class Sort:
         # tracked is a list of [x1, y1, x2, y2, track_id]
     """
 
-    def __init__(self, max_age: int = 15, min_hits: int = 3,
-                 iou_threshold: float = 0.3):
+    def __init__(self, max_age: int = 60, min_hits: int = 1,
+                 iou_threshold: float = 0.20, max_coast: int = 20):
         """
         Args:
-            max_age:       Delete track after this many unmatched frames
-            min_hits:      Require this many consecutive hits before reporting
-            iou_threshold: Minimum IoU to accept a detection↔track match
+            max_age:       Delete track after this many unmatched frames (default: 60)
+            min_hits:      Require this many hits before reporting (default: 1)
+            iou_threshold: Minimum IoU to accept a detection↔track match (default: 0.20)
+            max_coast:     Number of consecutive frames a track can coast on Kalman
+                           predictions when detection is skipped or async (default: 20)
         """
         self.max_age = max_age
         self.min_hits = min_hits
         self.iou_threshold = iou_threshold
+        self.max_coast = max_coast
         self.trackers: list[KalmanBoxTracker] = []
         self.frame_count = 0
+
+    def step_predict(self) -> list:
+
+        """
+        Advance all tracks by one step without feeding new detections.
+        Useful when detection runs asynchronously or is skipped on intermediate frames.
+        Returns list of [x1, y1, x2, y2, track_id] for tracks within max_coast.
+        """
+        self.frame_count += 1
+        alive = []
+        results = []
+        for trk in self.trackers:
+            trk.predict(is_step_predict=True)
+            if trk.time_since_update > self.max_age:
+                continue
+            alive.append(trk)
+            if trk.confirmed and trk.time_since_update <= self.max_coast:
+                bbox = trk.get_bbox()
+                results.append([*bbox, trk.id])
+        self.trackers = alive
+        return results
 
     def update(self, detections: np.ndarray) -> list:
         """
@@ -206,7 +264,7 @@ class Sort:
         # ── Predict all existing tracks ──────────────────────────────
         predictions = []
         for trk in self.trackers:
-            pred = trk.predict()
+            pred = trk.predict(is_step_predict=False)
             predictions.append(pred)
         predictions = np.array(predictions) if predictions else np.empty((0, 4))
 
@@ -234,10 +292,15 @@ class Sort:
                 continue  # track is dead, don't keep it
             alive.append(trk)
 
-            # Only report tracks that have been consistently matched
-            if trk.time_since_update == 0 and trk.hit_streak >= self.min_hits:
+            if trk.hit_streak >= self.min_hits or trk.hits >= self.min_hits:
+                trk.confirmed = True
+
+            # Only report tracks that have been confirmed and are within max_coast
+            if trk.confirmed and trk.time_since_update <= self.max_coast:
                 bbox = trk.get_bbox()
                 results.append([*bbox, trk.id])
 
         self.trackers = alive
         return results
+
+
